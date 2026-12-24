@@ -1,18 +1,14 @@
 import colorsys
-import json
-import requests as rq
-import time
+import os
+import signal
 import sys
-import unicornhathd
+import time
 import decimal
 import math
+import requests as rq
+import unicornhathd
 from io import BytesIO
 from datetime import datetime, timedelta
-
-try:
-    from dateutil import tz
-except ImportError:
-    sys.exit('This script requires the dateutil module\nInstall with: sudo pip install dateutil')
 
 try:
     import portolan
@@ -34,14 +30,30 @@ api_key = "YOUR OPENWEATHERMAP API KY HERE"
 
 disp_units = "metric"
 
+# Wind speed units: "mph", "km/h" or "m/s". (OpenWeatherMap sends m/s when disp_units is "metric".)
+wind_units = "mph"
+
+# From this hour (24h clock) the forecast shown is tomorrow's rather than what is left of today's.
+tomorrow_from_hour = 18
+
+# How often to fetch new data, and how soon to try again if that failed (seconds).
+refresh_time = 6 * 60
+retry_time = 60
+
+# Stop showing weather that is older than this, if it can't be updated (seconds).
+max_age = 2 * 60 * 60
+
 # Enter your lattitue & longitude here, for weather and moon phase functions.
 latitude = 51
 longitude = 0
 
 # You should be able to change this to any RSS feed, but it will only pick the latest entry in that feed.
-news_feed = "http://feeds.bbci.co.uk/news/rss.xml?edition=uk"
+news_feed = "https://feeds.bbci.co.uk/news/rss.xml?edition=uk"
 
 spacer = "* * * * * *"
+
+# The moon icons live next to this script, wherever it is started from.
+ICON_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "icons")
 
 dec = decimal.Decimal
 
@@ -58,77 +70,101 @@ FONT = ('/usr/share/fonts/truetype/roboto/unhinted/RobotoTTF/Roboto-Medium.ttf',
 # sudo apt install fonts-roboto
 # FONT = ('/usr/share/fonts/truetype/roboto/Roboto-Bold.ttf', 10)
 
-def same_day(tposix, tomorrow=False):
-    now = datetime.now(tz.tzlocal())
-    if tomorrow:
-        now += timedelta(days=1)
-    utc = datetime.fromtimestamp(tposix, tz.UTC)
-    local = utc.astimezone()
-    return local.date() == now.date()
+def fetch(url, params=None):
+    """Get a URL, returning None (and saying why) rather than raising if it fails."""
+    name = url.split("?")[0]
+    try:
+        resp = rq.get(url, params=params, timeout=10)
+    except rq.RequestException as e:
+        # Only print the type of error, the full message includes the API key.
+        print(f"Failed to get {name}: {type(e).__name__}", flush=True)
+        return None
+    if not resp.ok:
+        hint = " (check your API key)" if resp.status_code == 401 else ""
+        print(f"Failed to get {name}: HTTP {resp.status_code}{hint}", flush=True)
+        return None
+    return resp
+
+def compass(wind):
+    # The direction is sometimes missing from the data.
+    return portolan.point(wind['deg']) if 'deg' in wind else ""
+
+def wind_text(speed):
+    if disp_units == "imperial":
+        ms = speed / 2.23694  # OpenWeatherMap sends mph for imperial
+    else:
+        ms = speed
+    factor = {"mph": 2.23694, "km/h": 3.6, "m/s": 1}[wind_units]
+    return f"{ms * factor:0.0f} {wind_units}"
 
 def get_weather(api_key, lat, lon, units=disp_units):
-    resp = rq.get(f"https://api.openweathermap.org/data/2.5/weather?lat={lat}&lon={lon}&appid={api_key}&units={units}")
+    """Returns (current, forecast), either can be None if it could not be fetched."""
+    params = {'lat': lat, 'lon': lon, 'appid': api_key, 'units': units}
+    base = "https://api.openweathermap.org/data/2.5/"
+    current = forecast = None
+
+    resp = fetch(base + "weather", params)
     if resp:
-        current = json.loads(resp.content)
-        current['wind_direction'] = portolan.point(current['wind']['deg'])  # Convert degrees to compass points
-    else:
-        current = False
+        try:
+            data = resp.json()
+            current = {
+                'temp': data['main']['temp'],
+                'feels_like': data['main']['feels_like'],
+                'humidity': data['main']['humidity'],
+                'wind': data['wind']['speed'],
+                'wind_direction': compass(data['wind']),
+                'description': data['weather'][0]['description'],
+                'icon': data['weather'][0]['icon'],
+                'sunrise': local_time(data['sys'].get('sunrise')),
+                'sunset': local_time(data['sys'].get('sunset'))
+            }
+        except (ValueError, KeyError, IndexError) as e:
+            print(f"Unexpected current weather data: {e!r}", flush=True)
 
-    resp = rq.get(f"https://api.openweathermap.org/data/2.5/forecast?lat={lat}&lon={lon}&appid={api_key}&units={units}")
+    resp = fetch(base + "forecast", params)
     if resp:
-        forecast = json.loads(resp.content)
-    else:
-        print(f"Failed to get forecast: {resp.status_code} | {resp.content}")
-        forecast = False
-
-    today = list(filter(lambda l: same_day(l['dt'], tomorrow=False), forecast['list']))
-    if len(today) == 0:
-        today = list(filter(lambda l: same_day(l['dt'], tomorrow=True), forecast['list']))
-
-    high = -1000
-    wind = 0
-    wind_direction = 0
-    description = ""
-    weather_id = 0
-    humidity = 0
-
-    for fc in today:
-        if fc['main']['temp'] > high:
-            high = fc['main']['temp']
-            wind = fc['wind']['speed']
-            wind_direction = portolan.point(fc['wind']['deg'])  # Convert degrees to compass points
-            description = fc['weather'][0]['description']
-            weather_id = fc['weather'][0]['id']
-            humidity = fc['main']['humidity']
-
-    forecast = {
-        'temp': high,
-        'wind': wind,
-        'wind_direction': wind_direction,
-        'description': description,
-        'id': weather_id,
-        'humidity': humidity
-    }
+        try:
+            forecast = pick_forecast(resp.json()['list'])
+        except (ValueError, KeyError, IndexError) as e:
+            print(f"Unexpected forecast data: {e!r}", flush=True)
 
     return current, forecast
 
-def get_sun_times(api_key, lat, lon):
-    resp = rq.get(f"https://api.openweathermap.org/data/2.5/weather?lat={lat}&lon={lon}&appid={api_key}")
-    if resp:
-        data = json.loads(resp.content)
-        sunrise = datetime.fromtimestamp(data['sys']['sunrise'], tz.UTC).astimezone(tz.tzlocal()).strftime('%H:%M')
-        sunset = datetime.fromtimestamp(data['sys']['sunset'], tz.UTC).astimezone(tz.tzlocal()).strftime('%H:%M')
-    else:
-        sunrise = sunset = "N/A"
-    return sunrise, sunset
+def local_time(tposix):
+    return datetime.fromtimestamp(tposix).strftime('%H:%M') if tposix else "N/A"
+
+def pick_forecast(entries):
+    """Pick the warmest 3 hour slot of today, or of tomorrow in the evening."""
+    now = datetime.now()
+    day = "Today"
+    slots = [fc for fc in entries if datetime.fromtimestamp(fc['dt']).date() == now.date()]
+    if not slots or now.hour >= tomorrow_from_hour:
+        day = "Tomorrow"
+        tomorrow = (now + timedelta(days=1)).date()
+        slots = [fc for fc in entries if datetime.fromtimestamp(fc['dt']).date() == tomorrow]
+    if not slots:
+        return None
+
+    fc = max(slots, key=lambda l: l['main']['temp'])
+    return {
+        'day': day,
+        'temp': fc['main']['temp'],
+        'wind': fc['wind']['speed'],
+        'wind_direction': compass(fc['wind']),
+        'description': fc['weather'][0]['description'],
+        # The slot's icon can be a night one, but this is standing in for the whole day.
+        'icon': fc['weather'][0]['icon'].replace('n', 'd'),
+        'humidity': fc['main']['humidity']
+    }
 
 def get_latest_news():
-    feed = feedparser.parse(news_feed)
-    if feed.entries:
-        latest_news = feed.entries[0].title
-    else:
-        latest_news = "No news available."
-    return latest_news
+    # Fetched with requests as feedparser has no timeout of its own, and could hang here forever.
+    resp = fetch(news_feed)
+    if resp:
+        feed = feedparser.parse(resp.content)
+        if feed.entries:
+            return feed.entries[0].get('title')
+    return None
 
 # The code for this function was taken from here, http://inamidst.com/code/moonphase.py , 
 # All credits to Sean B. Palmer, thanks.
@@ -163,101 +199,82 @@ def get_moon_phase(now=None):
 def display_moon_image():
     """Fetches moon phase, selects corresponding icon, and opens the image."""
     moon_icons = {
-        "New Moon": "icons/new_moon.png",
-        "Waxing Crescent": "icons/waxing_crescent.png",
-        "First Quarter": "icons/first_quarter.png",
-        "Waxing Gibbous": "icons/waxing_gibbous.png",
-        "Full Moon": "icons/full_moon.png",
-        "Waning Gibbous": "icons/waning_gibbous.png",
-        "Last Quarter": "icons/last_quarter.png",
-        "Waning Crescent": "icons/waning_crescent.png"
+        "New Moon": "new_moon.png",
+        "Waxing Crescent": "waxing_crescent.png",
+        "First Quarter": "first_quarter.png",
+        "Waxing Gibbous": "waxing_gibbous.png",
+        "Full Moon": "full_moon.png",
+        "Waning Gibbous": "waning_gibbous.png",
+        "Last Quarter": "last_quarter.png",
+        "Waning Crescent": "waning_crescent.png"
     }
 
     try:
         moon_phase = get_moon_phase()  # Retrieve the moon phase
-        icon_path = moon_icons.get(moon_phase, "icons/default.png")  # Get the corresponding icon
+        icon_path = os.path.join(ICON_DIR, moon_icons.get(moon_phase, "default.png"))  # Get the corresponding icon
         return Image.open(icon_path)  # Open and return the image
     except Exception as e:
         print(f"Error loading moon image: {e}")
         return None  # Return None if an error occurs
 
 
-def get_icon(weather_id):
-    if weather_id in range(200, 233):
-        icon = '11d'
-    elif weather_id in range(300, 322):
-        icon = '09d'
-    elif weather_id in range(500, 505):
-        icon = '09d'
-    elif weather_id == 511:
-        icon = '13d'
-    elif weather_id in range(520, 532):
-        icon = '10d'
-    elif weather_id in range(600, 623):
-        icon = '13d'
-    elif weather_id in range(701, 782):
-        icon = '50d'
-    elif weather_id == 800:
-        icon = '01d'
-    elif weather_id == 801:
-        icon = '02d'
-    elif weather_id == 802:
-        icon = '03d'
-    elif weather_id in range(803, 805):
-        icon = '04d'
+icon_cache = {}
 
-    url = f"http://openweathermap.org/img/wn/{icon}@2x.png"
-    resp = rq.get(url)
-    if resp:
-        img = Image.open(BytesIO(resp.content))
-    else:
-        img = None
-    return img
+def get_icon(icon):
+    """Get a weather icon by its OpenWeatherMap name, e.g. 10d. Each one is only downloaded once."""
+    if icon not in icon_cache:
+        resp = fetch(f"https://openweathermap.org/img/wn/{icon}@2x.png")
+        if not resp:
+            return None
+        try:
+            img = Image.open(BytesIO(resp.content)).convert('RGBA')
+        except OSError as e:
+            print(f"Bad icon {icon}: {e}", flush=True)
+            return None
+        # Put it on a black background, otherwise the see-through edges come out too bright.
+        black = Image.new('RGBA', img.size, (0, 0, 0, 255))
+        icon_cache[icon] = Image.alpha_composite(black, img).convert('RGB')
+    return icon_cache[icon]
+
+def show_image(img):
+    unicornhathd.rotation(180)
+    unicornhathd.brightness(0.5)
+    width, height = unicornhathd.get_shape()
+    for x in range(width):
+        for y in range(height):
+            r, g, b = img.getpixel((y, x))
+            unicornhathd.set_pixel(x, y, r, g, b)
+    unicornhathd.show()
 
 def display_icon(img):
-    unicornhathd.rotation(180)
-    unicornhathd.brightness(0.5)
-    width, height = unicornhathd.get_shape()
-    img = ImageOps.fit(img, (width, height), bleed=0.15)
-    valid = False
-    for x in range(width):
-        for y in range(height):
-            pixel = img.getpixel((y, x))
-            r, g, b = int(pixel[0]), int(pixel[1]), int(pixel[2])
-            if r or g or b:
-                valid = True
-            unicornhathd.set_pixel(x, y, r, g, b)
-    if valid:
-        unicornhathd.show()
+    if img is None:
+        return
+    show_image(ImageOps.fit(img, unicornhathd.get_shape(), bleed=0.15))
+    time.sleep(4)
 
 def display_micon(img):
-    unicornhathd.rotation(180)
-    unicornhathd.brightness(0.5)
-    width, height = unicornhathd.get_shape()
+    if img is None:
+        return
+    img = img.convert('RGB')
+    # Stretch the contrast from the sky colour (top left corner) up to white. This has to be the same
+    # for every phase, ImageOps.autocontrast makes the dark new moon as bright as a full one.
+    lut = []
+    for sky in img.getpixel((0, 0)):
+        lut += [min(255, max(0, (v - sky) * 255 // (240 - sky))) for v in range(256)]
+    img = img.point(lut)
     # Resize with high-quality resampling
-    img = img.resize((width, height), Image.Resampling.LANCZOS)
-    # Enhance contrast slightly for better visibility
-    img = ImageOps.autocontrast(img)
-    valid = False
-    for x in range(width):
-        for y in range(height):
-            pixel = img.getpixel((y, x))
-            r, g, b = int(pixel[0]), int(pixel[1]), int(pixel[2])
-            if r or g or b:
-                valid = True
-            unicornhathd.set_pixel(x, y, r, g, b)
-    if valid:
-        unicornhathd.show()
+    show_image(img.resize(unicornhathd.get_shape(), Image.Resampling.LANCZOS))
+    time.sleep(4)
 
 def current_text(current):
-    c_text = "    {} Temp: {:0.0f} Feels Like: {:0.0f} Wind: {:0.1f} {} Humidity: {}% ".format(
-        current['weather'][0]['description'], current['main']['temp'], current['main']['feels_like'], current['wind']['speed'], current['wind_direction'], current['main']['humidity'])
-    return c_text
+    return "    {} Temp: {} Feels Like: {} Wind: {} {} Humidity: {}% ".format(
+        current['description'], round(current['temp']), round(current['feels_like']),
+        wind_text(current['wind']), current['wind_direction'], current['humidity'])
 
 def forecast_text(forecast):
-    fc_text = "    {} High: {:0.0f} Wind: {:0.1f} {} Humidity: {}%".format(
-        forecast['description'], forecast['temp'], forecast['wind'], forecast['wind_direction'], forecast['humidity'])
-    return fc_text
+    return "    {} High: {} Wind: {} {} Humidity: {}%".format(
+        forecast['description'], round(forecast['temp']),
+        wind_text(forecast['wind']), forecast['wind_direction'], forecast['humidity'])
 
 def display_date_time():
     now = datetime.now().strftime(" %d %B %Y - %H:%M")
@@ -293,60 +310,68 @@ def display_text(TEXT, font=FONT):
         time.sleep(0.025)
     unicornhathd.off()
 
-def is_connected():
-    try:
-        rq.get("http://openweathermap.org", timeout=5)
-        return True
-    except rq.ConnectionError:
-        return False
+def show_cycle(current, forecast, news):
+    """Run through everything once, leaving out whatever there is no data for."""
+    display_text(display_date_time())
+    time.sleep(1)
+    display_text(spacer)
+    if current:
+        display_text("Current:-")
+        time.sleep(0.5)
+        display_icon(get_icon(current['icon']))
+        display_text(current_text(current))
+        display_text(spacer)
+    if forecast:
+        display_text(f"{forecast['day']}:-")
+        time.sleep(0.5)
+        display_icon(get_icon(forecast['icon']))
+        display_text(forecast_text(forecast))
+        display_text(spacer)
+    if current:
+        display_text(f" Sunrise: {current['sunrise']} Sunset: {current['sunset']} ")
+        display_text(spacer)
+    if not current and not forecast:
+        display_text(" No weather data ")
+        display_text(spacer)
+    display_text(f" Moon Phase: {get_moon_phase()} ")
+    time.sleep(0.5)
+    display_micon(display_moon_image())
+    display_text(spacer)
+    if news:
+        display_text(f" Latest News: {news} ")
+        display_text(spacer)
 
 def main():
+    current = forecast = news = None
+    current_at = forecast_at = next_fetch = 0
     while True:
-        if is_connected():
-            current, forecast = get_weather(api_key, latitude, longitude)
-            sunrise, sunset = get_sun_times(api_key, latitude, longitude)
-            moon_phase = get_moon_phase()
-            ctext = current_text(current)
-            ftext = forecast_text(forecast)
-            current_icon = get_icon(current['weather'][0]['id'])
-            forecast_icon = get_icon(forecast['id'])
-            latest_news = get_latest_news()
-            moon_pic = display_moon_image()
-            t_end = time.time() + 60 * 6
-            while time.time() < t_end:
-                dnt = display_date_time()
-                display_text(dnt)
-                time.sleep(1)
-                display_text(spacer)
-                display_text("Current:-")
-                time.sleep(0.5)
-                display_icon(current_icon)
-                time.sleep(4)
-                display_text(ctext)
-                display_text(spacer)
-                display_text("Forecast:-")
-                time.sleep(0.5)
-                display_icon(forecast_icon)
-                time.sleep(4)
-                display_text(ftext)
-                display_text(spacer)
-                display_text(f" Sunrise: {sunrise} Sunset: {sunset} ")
-                display_text(spacer)
-                display_text(f" Moon Phase: {moon_phase} ")
-                time.sleep(0.5)
-                display_micon(moon_pic)
-                time.sleep(4)
-                display_text(spacer)
-                display_text(f" Latest News: {latest_news} ")
-                display_text(spacer)
-        else:
-            print("No internet connection. Pausing for 5 minutes.")
-            time.sleep(300)
+        # monotonic() isn't upset by the clock being corrected, the Pi has no battery backed one.
+        now = time.monotonic()
+        if now >= next_fetch or next_fetch == 0:
+            new_current, new_forecast = get_weather(api_key, latitude, longitude)
+            # Keep the last good data if something failed, until it gets too old.
+            if new_current:
+                current, current_at = new_current, now
+            elif now - current_at > max_age:
+                current = None
+            if new_forecast:
+                forecast, forecast_at = new_forecast, now
+            elif now - forecast_at > max_age:
+                forecast = None
+            news = get_latest_news() or news
+            next_fetch = now + (refresh_time if new_current and new_forecast else retry_time)
+        show_cycle(current, forecast, news)
+
+def stop(signum, frame):
+    # systemd (and kill) stop the script with SIGTERM, which Python doesn't treat like CTRL-C.
+    # Turning it into a normal exit lets the display get switched off below.
+    sys.exit(0)
 
 if __name__ == "__main__":
+    signal.signal(signal.SIGTERM, stop)
     try:
         main()
     except KeyboardInterrupt:
-        unicornhathd.off()
         print("Killed by CTRL-C")
-        sys.exit()
+    finally:
+        unicornhathd.off()
