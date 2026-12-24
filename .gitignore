@@ -102,3 +102,8 @@ venv.bak/
 
 # mypy
 .mypy_cache/
+
+# your own settings
+my_settings.py
+settings.json
+settings.tmp
